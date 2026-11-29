@@ -54,6 +54,13 @@ class HealthParserTest {
     }
 
     @Test
+    void unterminatedStatusValueIsRejected() {
+        assertThatThrownBy(() -> HealthParser.parse("{\"status\":\"UP"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("no status field");
+    }
+
+    @Test
     void missingStatusFails() {
         assertThatThrownBy(() -> HealthParser.parse("{\"components\":{}}"))
                 .isInstanceOf(IllegalArgumentException.class);

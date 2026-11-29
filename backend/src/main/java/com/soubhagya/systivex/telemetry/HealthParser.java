@@ -77,6 +77,9 @@ public final class HealthParser {
             } else if (c == '"') {
                 int[] end = new int[1];
                 String member = readString(json, i, end);
+                if (member == null) {
+                    return null;
+                }
                 i = end[0];
                 if (depth == 1 && "status".equals(member)) {
                     int colon = skipWhitespace(json, i);
@@ -102,7 +105,11 @@ public final class HealthParser {
         return i;
     }
 
-    /** Reads a quoted string, skipping escaped quotes so string bodies are opaque. */
+    /**
+     * Reads a quoted string, skipping escaped quotes so string bodies are
+     * opaque. Returns {@code null} when input ends before a closing quote;
+     * a partial token must never be treated as a valid value.
+     */
     private static String readString(String json, int start, int[] end) {
         StringBuilder content = new StringBuilder();
         int i = start + 1;
@@ -119,6 +126,6 @@ public final class HealthParser {
             }
         }
         end[0] = i;
-        return content.toString();
+        return null;
     }
 }
