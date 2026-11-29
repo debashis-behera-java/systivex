@@ -5,6 +5,7 @@ import com.soubhagya.systivex.twin.model.SystemEntityType;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 public record EvidencePacketRequest(
@@ -57,7 +58,7 @@ public record EvidencePacketRequest(
                     throw new IllegalArgumentException("includeTypes values must not be blank");
                 }
                 try {
-                    SystemEntityType.valueOf(raw.trim().toUpperCase());
+                    SystemEntityType.valueOf(raw.trim().toUpperCase(Locale.ROOT));
                 } catch (IllegalArgumentException e) {
                     throw new IllegalArgumentException("Unknown entity type: " + raw.trim());
                 }

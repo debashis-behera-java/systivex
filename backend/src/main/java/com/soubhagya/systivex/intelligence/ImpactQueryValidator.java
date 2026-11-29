@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -231,7 +232,7 @@ public final class ImpactQueryValidator {
                         "includeTypes values must not be blank");
             }
             try {
-                parsed.add(SystemEntityType.valueOf(raw.trim().toUpperCase()));
+                parsed.add(SystemEntityType.valueOf(raw.trim().toUpperCase(Locale.ROOT)));
             } catch (IllegalArgumentException e) {
                 throw new IllegalArgumentException("Unknown entity type: " + raw.trim());
             }
