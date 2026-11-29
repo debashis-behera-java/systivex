@@ -1,8 +1,6 @@
 package com.soubhagya.systivex.telemetry;
 
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Phase 6 deterministic parser for Spring Boot Actuator health bodies.
@@ -15,11 +13,12 @@ import java.util.regex.Pattern;
  * records the service as health-unavailable with a limitation instead of
  * inferring health.
  *
- * <p>Dependency-free by design (no JSON library): Actuator renders the
- * top-level status first ({@code {"status":"UP","components":{...}}}), so
- * the first textual {@code "status"} member is the service status. The
- * value itself is still validated against the known set — an unexpected
- * shape fails closed rather than guessing.
+ * <p>Dependency-free by design (no JSON library): the document is scanned
+ * once, tracking object depth while skipping string contents, so a
+ * {@code "status"} member nested under {@code components} can never be
+ * mistaken for the service status. The value itself is still validated
+ * against the known set — an unexpected shape fails closed rather than
+ * guessing.
  */
 public final class HealthParser {
 
@@ -28,9 +27,6 @@ public final class HealthParser {
     /** Health statuses Actuator reports; anything else is unexpected input. */
     private static final Set<String> KNOWN_STATUSES =
             Set.of("UP", "DOWN", "OUT_OF_SERVICE", "UNKNOWN");
-
-    private static final Pattern STATUS_MEMBER =
-            Pattern.compile("\"status\"\\s*:\\s*\"([^\"]*)\"");
 
     private HealthParser() {}
 
@@ -51,14 +47,78 @@ public final class HealthParser {
         if (!trimmed.startsWith("{")) {
             throw new IllegalArgumentException("Health response is not a JSON object");
         }
-        Matcher status = STATUS_MEMBER.matcher(trimmed);
-        if (!status.find()) {
+        String value = topLevelStatus(trimmed);
+        if (value == null) {
             throw new IllegalArgumentException("Health response carries no status field");
         }
-        String value = status.group(1).trim();
-        if (!KNOWN_STATUSES.contains(value)) {
-            throw new IllegalArgumentException("Unexpected health status: " + value);
+        String status = value.trim();
+        if (!KNOWN_STATUSES.contains(status)) {
+            throw new IllegalArgumentException("Unexpected health status: " + status);
         }
-        return value;
+        return status;
+    }
+
+    /**
+     * Returns the raw value of the first {@code status} member at object
+     * depth 1, or {@code null} when none exists. Nested component statuses
+     * and status-looking text inside string values are deliberately skipped.
+     */
+    private static String topLevelStatus(String json) {
+        int depth = 0;
+        int i = 0;
+        while (i < json.length()) {
+            char c = json.charAt(i);
+            if (c == '{') {
+                depth++;
+                i++;
+            } else if (c == '}') {
+                depth--;
+                i++;
+            } else if (c == '"') {
+                int[] end = new int[1];
+                String member = readString(json, i, end);
+                i = end[0];
+                if (depth == 1 && "status".equals(member)) {
+                    int colon = skipWhitespace(json, i);
+                    if (colon < json.length() && json.charAt(colon) == ':') {
+                        int valueStart = skipWhitespace(json, colon + 1);
+                        if (valueStart < json.length() && json.charAt(valueStart) == '"') {
+                            return readString(json, valueStart, new int[1]);
+                        }
+                    }
+                }
+            } else {
+                i++;
+            }
+        }
+        return null;
+    }
+
+    private static int skipWhitespace(String json, int from) {
+        int i = from;
+        while (i < json.length() && Character.isWhitespace(json.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    /** Reads a quoted string, skipping escaped quotes so string bodies are opaque. */
+    private static String readString(String json, int start, int[] end) {
+        StringBuilder content = new StringBuilder();
+        int i = start + 1;
+        while (i < json.length()) {
+            char c = json.charAt(i++);
+            if (c == '"') {
+                end[0] = i;
+                return content.toString();
+            }
+            if (c == '\\' && i < json.length()) {
+                content.append(c).append(json.charAt(i++));
+            } else {
+                content.append(c);
+            }
+        }
+        end[0] = i;
+        return content.toString();
     }
 }

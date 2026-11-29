@@ -24,6 +24,36 @@ class HealthParserTest {
     }
 
     @Test
+    void nestedComponentStatusBeforeTopLevelStatusIsIgnored() {
+        String body = "{\"components\":{\"db\":{\"status\":\"DOWN\"}},\"status\":\"UP\"}";
+
+        assertThat(HealthParser.parse(body)).isEqualTo("UP");
+    }
+
+    @Test
+    void nestedComponentStatusAfterTopLevelStatusIsIgnored() {
+        String body = "{\"status\":\"DOWN\",\"components\":{\"api\":{\"status\":\"UP\"}}}";
+
+        assertThat(HealthParser.parse(body)).isEqualTo("DOWN");
+    }
+
+    @Test
+    void nestedComponentStatusIsNotTreatedAsServiceStatus() {
+        String body = "{\"components\":{\"db\":{\"status\":\"UP\"}}}";
+
+        assertThatThrownBy(() -> HealthParser.parse(body))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("no status field");
+    }
+
+    @Test
+    void statusLikeTextInsideAStringValueIsIgnored() {
+        String body = "{\"note\":\"\\\"status\\\":\\\"DOWN\\\"\",\"status\":\"UP\"}";
+
+        assertThat(HealthParser.parse(body)).isEqualTo("UP");
+    }
+
+    @Test
     void missingStatusFails() {
         assertThatThrownBy(() -> HealthParser.parse("{\"components\":{}}"))
                 .isInstanceOf(IllegalArgumentException.class);
