@@ -214,8 +214,10 @@ small, reviewable commits with meaningful messages.
   `{timestamp, status, error, message, path, fieldErrors}`; target-service validation
   errors return `{status, error, message, path, fieldErrors}`; gateway-owned 502s and
   inventory/payment business or storage failures return `{status, error, message}`;
-  order-service business failures return `OrderResponse`, and its 409 idempotency
-  conflicts return `{status, error, message, path, reason}`. Gateway downstream 4xx
+  order-service business failures return `OrderResponse`; its 409 idempotency conflicts
+  return `{status, error, message, path, reason}`; and invalid keys (400), unreplayable
+  checkout state (503) and storage failures (503) return `{status, error, message, path}`.
+  Gateway downstream 4xx
   responses may be passed through with the downstream-owned body. Do not normalize or
   redesign existing API contracts without a separately reviewed compatibility decision.
 - **Security** — never bypass or weaken the JWT resource-server configuration, role
