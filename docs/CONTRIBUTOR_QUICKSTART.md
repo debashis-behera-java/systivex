@@ -87,7 +87,7 @@ work. The tests start a `postgres:18-alpine` container; a developer-installed
 PostgreSQL 18 server is for running the application, not a prerequisite for these
 tests, and integration tests do not use its data.
 
-From `backend/`, run the full verification used by CI (`.github/workflows/backend-ci.yml:40-43`):
+From the repository root, run the full verification used by CI (`.github/workflows/backend-ci.yml:40-43`):
 
 ```bash
 cd backend
