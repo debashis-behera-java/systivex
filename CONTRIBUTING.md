@@ -209,8 +209,17 @@ small, reviewable commits with meaningful messages.
 
 - **Tests** — new behavior needs tests; bug fixes should include a regression test. Add
   tests in the same area as the existing suite.
-- **Error handling** — preserve the existing stable HTTP error contract (the
-  `{status, error, message, path, fieldErrors}` envelope with 400/404/409 semantics).
+- **Error handling** — preserve the contract of the specific service you change; do not
+  assume one shared envelope. The control plane returns
+  `{timestamp, status, error, message, path, fieldErrors}`; target-service validation
+  errors return `{status, error, message, path, fieldErrors}`; gateway-owned 502s and
+  inventory/payment business or storage failures return `{status, error, message}`;
+  order-service business failures return `OrderResponse`; its 409 idempotency conflicts
+  return `{status, error, message, path, reason}`; and invalid keys (400), unreplayable
+  checkout state (503) and storage failures (503) return `{status, error, message, path}`.
+  Gateway downstream 4xx
+  responses may be passed through with the downstream-owned body. Do not normalize or
+  redesign existing API contracts without a separately reviewed compatibility decision.
 - **Security** — never bypass or weaken the JWT resource-server configuration, role
   policy, loopback guards, or fail-closed startup behavior. Never log tokens, secrets, or
   request bodies.
