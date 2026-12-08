@@ -450,12 +450,20 @@ public class TargetRepositoryScanner {
     }
 
     private static String parseDatabaseName(String jdbcUrl, Path file) {
-        Matcher matcher = JDBC_DB.matcher(jdbcUrl.substring(jdbcUrl.indexOf("://") + 3));
+        int schemeSeparator = jdbcUrl.indexOf("://");
+        if (schemeSeparator <= 0) {
+            throw cannotDetermineDatabase(file);
+        }
+        Matcher matcher = JDBC_DB.matcher(jdbcUrl.substring(schemeSeparator + 3));
         if (!matcher.find()) {
-            throw new IllegalArgumentException(
-                    "Cannot determine database name from datasource URL in " + file);
+            throw cannotDetermineDatabase(file);
         }
         return matcher.group(1);
+    }
+
+    private static IllegalArgumentException cannotDetermineDatabase(Path file) {
+        return new IllegalArgumentException(
+                "Cannot determine database name from datasource URL in " + file);
     }
 
     /** Resolves a {@code ${ENV:default}} placeholder to its default without touching the environment. */

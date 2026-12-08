@@ -280,6 +280,78 @@ class TargetRepositoryScannerTest {
         assertThatThrownBy(() -> scanner.scan(root)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void datasourceUrlWithoutSchemeFailsClosed(@TempDir Path root) throws IOException {
+        writeService(
+                root,
+                "order-service",
+                """
+                spring.application.name=order-service
+                server.port=8082
+                spring.datasource.url=x
+                spring.datasource.username=order_app
+                """,
+                """
+                @RequestMapping("/api/v1/orders")
+                public class OrderController {
+                    @PostMapping
+                    public String checkout() { return "ok"; }
+                }
+                """,
+                null);
+        assertThatThrownBy(() -> scanner.scan(root))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot determine database name");
+    }
+
+    @Test
+    void datasourceUrlWithoutSchemeCannotGuessDatabaseName(@TempDir Path root) throws IOException {
+        writeService(
+                root,
+                "order-service",
+                """
+                spring.application.name=order-service
+                server.port=8082
+                spring.datasource.url=xy/z
+                spring.datasource.username=order_app
+                """,
+                """
+                @RequestMapping("/api/v1/orders")
+                public class OrderController {
+                    @PostMapping
+                    public String checkout() { return "ok"; }
+                }
+                """,
+                "CREATE TABLE orders (id UUID NOT NULL PRIMARY KEY);");
+        assertThatThrownBy(() -> scanner.scan(root))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot determine database name");
+    }
+
+    @Test
+    void datasourceUrlWithoutSchemeNameFailsClosed(@TempDir Path root) throws IOException {
+        writeService(
+                root,
+                "order-service",
+                """
+                spring.application.name=order-service
+                server.port=8082
+                spring.datasource.url=://localhost/order_db
+                spring.datasource.username=order_app
+                """,
+                """
+                @RequestMapping("/api/v1/orders")
+                public class OrderController {
+                    @PostMapping
+                    public String checkout() { return "ok"; }
+                }
+                """,
+                null);
+        assertThatThrownBy(() -> scanner.scan(root))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot determine database name");
+    }
+
     private static void writeService(
             Path root, String dir, String properties, String controller, String migration)
             throws IOException {

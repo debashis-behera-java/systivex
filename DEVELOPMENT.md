@@ -348,7 +348,11 @@ numeric equality, not byte-identical response bytes: an amount sent as
 `1499.0` comes back as `1499.00` on replay because it is read from the
 two-decimal column.
 
-Tests (191 total across the four services, Testcontainers PostgreSQL, no local databases touched): gateway 34, order 91, payment 31, and inventory 35.
+Tests (211 total across the four services, Testcontainers PostgreSQL, no local databases touched): gateway 38, order 100, payment 34, and inventory 39.
+The standalone exception-handler contract tests can also be run individually from each
+service directory, for example `./mvnw.cmd -B "-Dtest=GatewayExceptionHandlerContractTest" test`;
+those focused runs need no Docker or Testcontainers. The full `./mvnw.cmd test` suites still
+use Testcontainers PostgreSQL.
 Each service has real-HTTP boundary tests — inventory/payment/order boot against
 throwaway containers (Flyway-migrated, so migration startup is covered),
 order/gateway tests stub only the downstream side with loopback stub servers.
