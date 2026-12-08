@@ -659,8 +659,11 @@ Implemented:
   `POST /api/v1/twin/observations` pulls loopback Actuator health plus the
   six allowlisted business counters into the namespaced `runtime`
   metadata key of matched `target-service:*` rows (one transaction,
-  fail-closed, bounded receipt; see `DECISIONS.md` D24). No migration, no
-  new dependencies; trace/log presence deliberately absent.
+  fail-closed, bounded receipt; see `DECISIONS.md` D24). For the current
+  pre-refactor transaction baseline — where the transaction boundary sits
+  relative to HTTP collection, validation, and writes — see
+  [Telemetry transaction flow](docs/telemetry-transaction-flow.md).
+  No migration, no new dependencies; trace/log presence deliberately absent.
 - Change-risk assessment (Phase 7): ordinal classification in the control
   plane (`intelligence` package); `GET /api/v1/twin/risk` joins the Phase 5
   impacted set with Phase 6 runtime facts (depth base, 5+ path fan-out,
