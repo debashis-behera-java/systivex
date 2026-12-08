@@ -4,7 +4,7 @@
 >
 > This document describes the telemetry observation flow **as implemented in
 > the current checkout** (`main` at
-> `61cef5e096af89fc6d02eef785a60cdc0ef40518`). It is a baseline for
+> `9c21b1169a4e0d876096e9f94679a218f44bc2d0`). It is a baseline for
 > maintainers and contributors, not a design for future work. The planned
 > refactor that moves HTTP collection out of the JPA write transaction is
 > tracked separately in issue
@@ -223,7 +223,7 @@ behaviours are covered by the tests described in §7:
   and collection targets come only from twin metadata on `127.0.0.1`
   (D24, `DECISIONS.md:448-458,488-490`).
 - **Strict allowlist.** Health status is restricted to
-  `UP`/`DOWN`/`OUT_OF_SERVICE`/`UNKNOWN` (`HealthParser.java:29-30`), and
+  `UP`/`DOWN`/`OUT_OF_SERVICE`/`UNKNOWN` (`HealthParser.java:28-29`), and
   exactly six tag-free business counter families are admitted
   (`AllowedCounters.java:34-41`): `checkout.success`/`checkout.failure`
   (order), `inventory.reservation.success`/`rejected` (inventory), and
@@ -270,17 +270,25 @@ behaviours are covered by the tests described in §7:
 ## 5. Parsers and bounds
 
 Both parsers are pure, dependency-free, and fail closed
-(`HealthParser.java:10-22`; `PrometheusCounterParser.java:12-36`).
+(`HealthParser.java:5-22`; `PrometheusCounterParser.java:12-36`).
 
-**`HealthParser`** (`HealthParser.java:24-64`): rejects empty/blank
-bodies (`:44-46`), trimmed bodies over 65,536 characters (`:26,47-50`),
-and non-object bodies (`:51-53`); extracts the first textual `"status"`
-member (Actuator renders the top-level status first; the parser does not
-structurally parse JSON object depth) (`:32-33,54-57`) and accepts only
-the four known statuses (`:29-30,58-62`). Only the validated status
-string becomes a fact; the raw body is never stored (`:10-16`). In the
-service, a health parse failure is caught per service and recorded as a
-limitation (§2.4).
+**`HealthParser`** (`HealthParser.java:23-131`): rejects empty/blank
+bodies (`:40-42`), trimmed bodies over 65,536 characters (`:25,43-46`),
+and non-object bodies (`:47-49`). It then performs a single
+dependency-free bounded scan (`topLevelStatus`, `:61-98`) that tracks
+JSON object depth while skipping string contents, and selects only the
+first `"status"` member at depth 1 (`:84`). Nested component statuses
+and status-looking text inside string values are therefore skipped, and
+escaped characters are handled by a string reader that consumes escape
+pairs so escaped quotes or backslashes cannot end a string early or
+expose a fake member (`readString`, `:108-130`, escape handling at
+`:122-123`). An unterminated string — including an unterminated status
+value — yields no status and fails closed (`:50-53,129`). This is a
+bounded depth-tracking scanner, not a complete JSON parser. The
+extracted value must still be one of the four known statuses
+(`:28-29,54-58`). Only the validated status string becomes a fact; the
+raw body is never stored (`:8-11`). In the service, a health parse
+failure is caught per service and recorded as a limitation (§2.4).
 
 **`PrometheusCounterParser`** (`PrometheusCounterParser.java:38-142`):
 rejects null/blank bodies (`:60-62`), payloads over 262,144 characters
