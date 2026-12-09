@@ -13,9 +13,6 @@ import com.soubhagya.systivex.twin.repository.SystemEntityRepository;
 import com.soubhagya.systivex.twin.repository.SystemRelationshipRepository;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -30,12 +27,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -294,19 +294,38 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
 
     @Test
     void writerAndSyncCompeteForSameRowLocksWithoutDeadlock() throws Exception {
+        // Each contender must hit its holder-owned row as its FIRST lock, so
+        // neither 3s lock-timeout clock depends on the other contender
+        // reaching a shared row first: sync locks refs in ascending
+        // externalRef order, where every target-api:* ref sorts before
+        // target-database:, target-service: and target-table: refs, so its
+        // first lock is the smallest target-api ref; the telemetry writer
+        // locks only target-service:* refs, whose smallest is the gateway
+        // service row.
+        String firstApiRef = entities.findAll().stream()
+                .map(SystemEntity::getExternalRef)
+                .filter(ref -> ref != null && ref.startsWith("target-api:"))
+                .min(String::compareTo)
+                .orElseThrow();
+        AtomicInteger holderPid = new AtomicInteger(0);
         CountDownLatch holderLocked = new CountDownLatch(1);
         CountDownLatch releaseHolder = new CountDownLatch(1);
         ExecutorService holderPool = Executors.newSingleThreadExecutor();
         ExecutorService contenderPool = Executors.newFixedThreadPool(2);
-        Future<?> holder = holderPool.submit(() -> {
+        holderPool.submit(() -> {
             txTemplate.executeWithoutResult(status -> {
+                entities.findByExternalRefForUpdate(firstApiRef).orElseThrow();
                 entities.findByExternalRefForUpdate(GATEWAY).orElseThrow();
+                holderPid.set(new JdbcTemplate(dataSource)
+                        .queryForObject("select pg_backend_pid()", Integer.class));
                 holderLocked.countDown();
                 awaitQuietly(releaseHolder);
             });
             return null;
         });
         ObservationReceipt receipt;
+        Future<ObservationReceipt> observationAttempt = null;
+        Future<SyncResult> syncAttempt = null;
         CountDownLatch collecting = new CountDownLatch(1);
         CountDownLatch releaseCollection = new CountDownLatch(1);
         AtomicBoolean firstFetch = new AtomicBoolean(true);
@@ -323,20 +342,18 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             // Start the observer first and park it inside collection (no row
             // locks held yet). This absorbs all warmup latency before either
             // contender's 3s lock-timeout clock starts.
-            Future<ObservationReceipt> observationAttempt =
-                    contenderPool.submit(() -> service(blockingSource).observe());
+            observationAttempt = contenderPool.submit(() -> service(blockingSource).observe());
             assertThat(collecting.await(10, TimeUnit.SECONDS)).isTrue();
 
-            // Sync runs next: it locks rows ahead of GATEWAY in ascending
-            // externalRef order, then blocks on GATEWAY held above.
-            Future<SyncResult> syncAttempt =
-                    contenderPool.submit(() -> syncService.synchronize(realRoot));
-            awaitLockWaiters(1);
+            // Sync runs next: its first lock (the smallest target-api ref)
+            // is held by the holder transaction, so it blocks there.
+            syncAttempt = contenderPool.submit(() -> syncService.synchronize(realRoot));
+            awaitLockWaiters(1, holderPid.get());
 
-            // Let collection finish: the writer then blocks on the same
-            // GATEWAY row as its first lock.
+            // Let collection finish: the writer then blocks on the GATEWAY
+            // row held by the holder, as its first lock.
             releaseCollection.countDown();
-            awaitLockWaiters(2);
+            awaitLockWaiters(2, holderPid.get());
 
             // Both writers are genuinely queued on PostgreSQL row locks.
             assertThat(syncAttempt.isDone()).isFalse();
@@ -354,12 +371,18 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             assertThat(sync.entitiesUnchanged()).isEqualTo(15);
             assertThat(sync.relationshipsCreated()).isZero();
             assertThat(sync.relationshipsUnchanged()).isEqualTo(18);
-
-            holder.get(10, TimeUnit.SECONDS);
         } finally {
+            // Release every gate first so parked/blocked contenders can
+            // drain, then shut both executors down gracefully and await
+            // actual worker termination (bounded, with a shutdownNow()
+            // fallback): Future.cancel() + get() alone would not prove the
+            // underlying tasks terminated, since cancellation can return
+            // while a task is still unwinding. Cleanup never masks the
+            // original pass/fail outcome.
             releaseHolder.countDown();
-            holderPool.shutdownNow();
-            contenderPool.shutdownNow();
+            releaseCollection.countDown();
+            shutdownAndAwait(holderPool);
+            shutdownAndAwait(contenderPool);
         }
 
         assertAllHaveRuntime();
@@ -441,31 +464,54 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
                         && e.getMetadata().containsKey(TelemetryConnector.RUNTIME_KEY));
     }
 
-    private void awaitLockWaiters(int expectedWaiters) throws Exception {
+    private static void shutdownAndAwait(ExecutorService executor) {
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+                executor.awaitTermination(10, TimeUnit.SECONDS);
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            try {
+                executor.awaitTermination(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                // Fall through and restore the interrupt flag below.
+            }
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void awaitLockWaiters(int expectedWaiters, int holderPid) throws Exception {
         long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         while (System.nanoTime() < deadlineNanos) {
-            if (countLockWaiters() >= expectedWaiters) {
+            if (countLockWaiters(holderPid) >= expectedWaiters) {
                 return;
             }
             Thread.sleep(25);
         }
         throw new AssertionError(
-                "expected at least " + expectedWaiters + " queued row-lock waiters");
+                "expected at least " + expectedWaiters
+                        + " row-lock waiter(s) queued behind holder pid " + holderPid);
     }
 
-    private int countLockWaiters() {
-        // Contending row-lock waits surface in pg_locks as ungranted
-        // transactionid ShareLock waits on the lock holder's transaction id
-        // (and, for a waiter queued behind another waiter, as tuple locks).
+    private int countLockWaiters(int holderPid) {
+        if (holderPid <= 0) {
+            return 0;
+        }
+        // Scope inspection to backends in this database that PostgreSQL
+        // reports as blocked by the holder backend (pg_blocking_pids), so
+        // unrelated lock waits elsewhere in the instance can neither
+        // satisfy the await nor mask a missing contender.
         String sql =
-                "select count(*) from pg_locks where not granted "
-                        + "and locktype in ('transactionid', 'tuple')";
-        try (Connection connection = dataSource.getConnection();
-                var statement = connection.createStatement();
-                ResultSet rs = statement.executeQuery(sql)) {
-            rs.next();
-            return rs.getInt(1);
-        } catch (SQLException e) {
+                "select count(*) from pg_stat_activity a "
+                        + "where a.datname = current_database() "
+                        + "and a.backend_type = 'client backend' "
+                        + "and a.pid <> pg_backend_pid() "
+                        + "and ? = any (pg_blocking_pids(a.pid))";
+        try {
+            return new JdbcTemplate(dataSource).queryForObject(sql, Integer.class, holderPid);
+        } catch (DataAccessException e) {
             throw new IllegalStateException("failed to count queued lock waiters", e);
         }
     }

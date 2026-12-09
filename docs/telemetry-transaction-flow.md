@@ -447,9 +447,15 @@ row lock fails bounded at the configured 3s timeout (asserted via
 elapsed time between 2,500 ms and 10 s, and PostgreSQL SQLState
 `55P03`); concurrent observers serialize without deadlock; a sync
 running during collection neither deadlocks nor loses runtime; a
-dedicated writer-versus-sync test holds the first sorted row in a
-separate transaction, queues both writers on it (detected via
-`pg_locks`), releases, and asserts both complete with runtime metadata
+dedicated writer-versus-sync test holds each contender's first lock
+in a separate transaction — the smallest `target-api:` ref for sync
+(every `target-api:` ref sorts before `target-database:`,
+`target-service:` and `target-table:` refs, and sync locks in ascending
+`externalRef` order) and the gateway service row
+`target-service:gateway-service` for the telemetry writer (its first
+lock) — queues both writers behind the holder (detected via PostgreSQL
+blocking-pid relationships scoped to the holder backend), releases, and
+asserts both complete without deadlock with runtime metadata
 preserved; and a stale-persistence-context test proves the writer's
 refresh by observing an "unchanged" verdict against concurrently
 committed identical facts. Concurrency is coordinated with
@@ -462,7 +468,12 @@ rows are locked in ascending `externalRef` order (even when inputs
 arrive in reverse order), that every locked instance is refreshed under
 `PESSIMISTIC_WRITE` with the 3s hint, and that no save/mutation happens
 before the last lock and refresh — i.e. locks before mutation, on the
-exact locked instances.
+exact locked instances. For the writer, the refresh mock additionally
+asserts — inside its callback, per entity — that the entity's metadata
+contains no `runtime` key yet, proving no runtime mutation happens
+before refresh; and the `SET LOCAL lock_timeout` setup is verified
+through the returned `Query`'s `executeUpdate()` invocation, ordered
+before the first lock.
 
 **Sync refresh regression.** `TwinSyncServiceTest` complements these
 with a PostgreSQL test in which the persistence context holds a stale

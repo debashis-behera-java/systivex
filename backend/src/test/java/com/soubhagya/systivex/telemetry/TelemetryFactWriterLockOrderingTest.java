@@ -2,6 +2,7 @@ package com.soubhagya.systivex.telemetry;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -56,9 +57,25 @@ class TelemetryFactWriterLockOrderingTest {
         when(entityRepo.save(any(SystemEntity.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
+        Map<String, Object> hints = Map.of("jakarta.persistence.lock.timeout", 3000);
         EntityManager entityManager = mock(EntityManager.class);
-        when(entityManager.createNativeQuery(any(String.class)))
-                .thenReturn(mock(jakarta.persistence.Query.class));
+        jakarta.persistence.Query timeoutQuery = mock(jakarta.persistence.Query.class);
+        when(entityManager.createNativeQuery(any(String.class))).thenReturn(timeoutQuery);
+        // Prove refresh precedes mutation: at refresh time for each entity, its
+        // metadata must not yet contain any runtime evidence.
+        for (SystemEntity existing : List.of(existingA, existingB, existingC)) {
+            doAnswer(invocation -> {
+                        SystemEntity refreshed = invocation.getArgument(0);
+                        assertThat(refreshed.getMetadata())
+                                .describedAs(
+                                        "runtime metadata must not be mutated before refresh of %s",
+                                        refreshed.getExternalRef())
+                                .doesNotContainKey(TelemetryConnector.RUNTIME_KEY);
+                        return null;
+                    })
+                    .when(entityManager)
+                    .refresh(existing, LockModeType.PESSIMISTIC_WRITE, hints);
+        }
 
         TelemetryFactWriter writer = new TelemetryFactWriter(entityRepo);
         Field entityManagerField = TelemetryFactWriter.class.getDeclaredField("entityManager");
@@ -92,9 +109,9 @@ class TelemetryFactWriterLockOrderingTest {
             assertThat(String.valueOf(runtime.get("observedAt"))).isEqualTo(now.toString());
         }
 
-        Map<String, Object> hints = Map.of("jakarta.persistence.lock.timeout", 3000);
-        InOrder inOrder = inOrder(entityRepo, entityManager);
+        InOrder inOrder = inOrder(entityRepo, entityManager, timeoutQuery);
         inOrder.verify(entityManager).createNativeQuery("SET LOCAL lock_timeout = 3000");
+        inOrder.verify(timeoutQuery).executeUpdate();
         inOrder.verify(entityRepo).findByExternalRefForUpdate("svc:a");
         inOrder.verify(entityRepo).findByExternalRefForUpdate("svc:b");
         inOrder.verify(entityRepo).findByExternalRefForUpdate("svc:c");
