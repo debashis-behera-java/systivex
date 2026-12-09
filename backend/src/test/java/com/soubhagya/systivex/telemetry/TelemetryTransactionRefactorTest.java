@@ -13,6 +13,9 @@ import com.soubhagya.systivex.twin.repository.SystemEntityRepository;
 import com.soubhagya.systivex.twin.repository.SystemRelationshipRepository;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,8 +30,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -56,6 +61,7 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
     @Autowired private SystemRelationshipRepository relationships;
     @Autowired private TelemetryFactWriter factWriter;
     @Autowired private PlatformTransactionManager transactionManager;
+    @Autowired private DataSource dataSource;
 
     private TransactionTemplate txTemplate;
     private Path realRoot;
@@ -202,11 +208,14 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             long startedNanos = System.nanoTime();
             Future<ObservationReceipt> attempt = observerPool.submit(() -> service().observe());
 
-            assertThatThrownBy(() -> attempt.get(30, TimeUnit.SECONDS))
+            assertThatThrownBy(() -> attempt.get(20, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class)
                     .satisfies(e -> assertLockTimeoutCause((ExecutionException) e));
             long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
-            assertThat(elapsedMillis).isLessThan(25_000);
+            // The configured bound is 3,000 ms per lock attempt: prove the attempt
+            // really waited on the held lock (>= 2,500 ms) and that the failure was
+            // bounded (<= 10 s, generous for CI) rather than hanging or timing out late.
+            assertThat(elapsedMillis).isBetween(2_500L, 10_000L);
         } finally {
             release.countDown();
             holder.get(10, TimeUnit.SECONDS);
@@ -284,6 +293,85 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
     }
 
     @Test
+    void writerAndSyncCompeteForSameRowLocksWithoutDeadlock() throws Exception {
+        CountDownLatch holderLocked = new CountDownLatch(1);
+        CountDownLatch releaseHolder = new CountDownLatch(1);
+        ExecutorService holderPool = Executors.newSingleThreadExecutor();
+        ExecutorService contenderPool = Executors.newFixedThreadPool(2);
+        Future<?> holder = holderPool.submit(() -> {
+            txTemplate.executeWithoutResult(status -> {
+                entities.findByExternalRefForUpdate(GATEWAY).orElseThrow();
+                holderLocked.countDown();
+                awaitQuietly(releaseHolder);
+            });
+            return null;
+        });
+        ObservationReceipt receipt;
+        CountDownLatch collecting = new CountDownLatch(1);
+        CountDownLatch releaseCollection = new CountDownLatch(1);
+        AtomicBoolean firstFetch = new AtomicBoolean(true);
+        TelemetrySource blockingSource = port -> {
+            if (firstFetch.compareAndSet(true, false)) {
+                collecting.countDown();
+                awaitQuietly(releaseCollection);
+            }
+            return snapshots.get(port);
+        };
+        try {
+            assertThat(holderLocked.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // Start the observer first and park it inside collection (no row
+            // locks held yet). This absorbs all warmup latency before either
+            // contender's 3s lock-timeout clock starts.
+            Future<ObservationReceipt> observationAttempt =
+                    contenderPool.submit(() -> service(blockingSource).observe());
+            assertThat(collecting.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // Sync runs next: it locks rows ahead of GATEWAY in ascending
+            // externalRef order, then blocks on GATEWAY held above.
+            Future<SyncResult> syncAttempt =
+                    contenderPool.submit(() -> syncService.synchronize(realRoot));
+            awaitLockWaiters(1);
+
+            // Let collection finish: the writer then blocks on the same
+            // GATEWAY row as its first lock.
+            releaseCollection.countDown();
+            awaitLockWaiters(2);
+
+            // Both writers are genuinely queued on PostgreSQL row locks.
+            assertThat(syncAttempt.isDone()).isFalse();
+            assertThat(observationAttempt.isDone()).isFalse();
+
+            releaseHolder.countDown();
+
+            receipt = observationAttempt.get(30, TimeUnit.SECONDS);
+            assertThat(receipt.servicesProcessed()).isEqualTo(4);
+            assertThat(receipt.factsUpdated()).isEqualTo(4);
+
+            SyncResult sync = syncAttempt.get(30, TimeUnit.SECONDS);
+            assertThat(sync.entitiesCreated()).isZero();
+            assertThat(sync.entitiesUpdated()).isZero();
+            assertThat(sync.entitiesUnchanged()).isEqualTo(15);
+            assertThat(sync.relationshipsCreated()).isZero();
+            assertThat(sync.relationshipsUnchanged()).isEqualTo(18);
+
+            holder.get(10, TimeUnit.SECONDS);
+        } finally {
+            releaseHolder.countDown();
+            holderPool.shutdownNow();
+            contenderPool.shutdownNow();
+        }
+
+        assertAllHaveRuntime();
+        SystemEntity order = entities.findByExternalRef(ORDER).orElseThrow();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> runtime =
+                (Map<String, Object>) order.getMetadata().get(TelemetryConnector.RUNTIME_KEY);
+        assertThat(String.valueOf(runtime.get("observedAt")))
+                .isEqualTo(receipt.observedAt().toString());
+    }
+
+    @Test
     void writerRefreshesStalePersistenceContextInstanceBeforeComparing() {
         Map<String, Boolean> changed = txTemplate.execute(status -> {
             SystemEntity gateway = entities.findByExternalRef(GATEWAY).orElseThrow();
@@ -324,20 +412,18 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
     private void assertLockTimeoutCause(ExecutionException e) {
         Throwable cause = e.getCause();
         StringBuilder chain = new StringBuilder();
+        PSQLException sqlException = null;
         while (cause != null) {
             chain.append(cause.getClass().getName()).append(": ").append(cause.getMessage()).append(" | ");
+            if (cause instanceof PSQLException psqlException) {
+                sqlException = psqlException;
+            }
             cause = cause.getCause();
         }
-        String text = chain.toString().toLowerCase();
-        assertThat(text)
-                .describedAs("expected a bounded lock-timeout failure, got: %s", chain)
-                .contains("lock")
-                .satisfiesAnyOf(
-                        t -> assertThat(t).contains("timeout"),
-                        t -> assertThat(t).contains("pessimistic"),
-                        t -> assertThat(t).contains("cannotacquirelock"),
-                        t -> assertThat(t).contains("could not acquire"),
-                        t -> assertThat(t).contains("55p03"));
+        assertThat((Throwable) sqlException)
+                .describedAs("expected PostgreSQL lock-timeout (SQLState 55P03) in cause chain: %s", chain)
+                .isNotNull();
+        assertThat(sqlException.getSQLState()).isEqualTo("55P03");
     }
 
     private void assertAllHaveRuntime() {
@@ -353,6 +439,35 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
         assertThat(entities.findAll())
                 .noneMatch(e -> e.getMetadata() != null
                         && e.getMetadata().containsKey(TelemetryConnector.RUNTIME_KEY));
+    }
+
+    private void awaitLockWaiters(int expectedWaiters) throws Exception {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (System.nanoTime() < deadlineNanos) {
+            if (countLockWaiters() >= expectedWaiters) {
+                return;
+            }
+            Thread.sleep(25);
+        }
+        throw new AssertionError(
+                "expected at least " + expectedWaiters + " queued row-lock waiters");
+    }
+
+    private int countLockWaiters() {
+        // Contending row-lock waits surface in pg_locks as ungranted
+        // transactionid ShareLock waits on the lock holder's transaction id
+        // (and, for a waiter queued behind another waiter, as tuple locks).
+        String sql =
+                "select count(*) from pg_locks where not granted "
+                        + "and locktype in ('transactionid', 'tuple')";
+        try (Connection connection = dataSource.getConnection();
+                var statement = connection.createStatement();
+                ResultSet rs = statement.executeQuery(sql)) {
+            rs.next();
+            return rs.getInt(1);
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to count queued lock waiters", e);
+        }
     }
 
     private static void awaitQuietly(CountDownLatch latch) {
