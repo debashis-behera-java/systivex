@@ -312,7 +312,7 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
         CountDownLatch releaseHolder = new CountDownLatch(1);
         ExecutorService holderPool = Executors.newSingleThreadExecutor();
         ExecutorService contenderPool = Executors.newFixedThreadPool(2);
-        holderPool.submit(() -> {
+        Future<?> holderFuture = holderPool.submit(() -> {
             txTemplate.executeWithoutResult(status -> {
                 entities.findByExternalRefForUpdate(firstApiRef).orElseThrow();
                 entities.findByExternalRefForUpdate(GATEWAY).orElseThrow();
@@ -324,6 +324,7 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             return null;
         });
         ObservationReceipt receipt;
+        Throwable primaryFailure = null;
         Future<ObservationReceipt> observationAttempt = null;
         Future<SyncResult> syncAttempt = null;
         CountDownLatch collecting = new CountDownLatch(1);
@@ -360,6 +361,9 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             assertThat(observationAttempt.isDone()).isFalse();
 
             releaseHolder.countDown();
+            // Surface holder-side failures (lock acquisition / commit) on the
+            // success path instead of discarding the holder future.
+            holderFuture.get(10, TimeUnit.SECONDS);
 
             receipt = observationAttempt.get(30, TimeUnit.SECONDS);
             assertThat(receipt.servicesProcessed()).isEqualTo(4);
@@ -371,6 +375,9 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             assertThat(sync.entitiesUnchanged()).isEqualTo(15);
             assertThat(sync.relationshipsCreated()).isZero();
             assertThat(sync.relationshipsUnchanged()).isEqualTo(18);
+        } catch (Throwable t) {
+            primaryFailure = t;
+            throw t;
         } finally {
             // Release every gate first so parked/blocked contenders can
             // drain, then shut both executors down gracefully and await
@@ -381,8 +388,24 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             // original pass/fail outcome.
             releaseHolder.countDown();
             releaseCollection.countDown();
-            shutdownAndAwait(holderPool);
-            shutdownAndAwait(contenderPool);
+            try {
+                shutdownAndAwait(holderPool);
+            } catch (Throwable cleanupFailure) {
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(cleanupFailure);
+                } else {
+                    throw cleanupFailure;
+                }
+            }
+            try {
+                shutdownAndAwait(contenderPool);
+            } catch (Throwable cleanupFailure) {
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(cleanupFailure);
+                } else {
+                    throw cleanupFailure;
+                }
+            }
         }
 
         assertAllHaveRuntime();
@@ -469,16 +492,23 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
         try {
             if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
                 executor.shutdownNow();
-                executor.awaitTermination(10, TimeUnit.SECONDS);
+                if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+                    throw new AssertionError("executor did not terminate within bounded cleanup");
+                }
             }
         } catch (InterruptedException e) {
             executor.shutdownNow();
+            boolean terminated;
             try {
-                executor.awaitTermination(10, TimeUnit.SECONDS);
+                terminated = executor.awaitTermination(10, TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {
-                // Fall through and restore the interrupt flag below.
+                terminated = false;
             }
             Thread.currentThread().interrupt();
+            if (!terminated) {
+                throw new AssertionError(
+                        "executor did not terminate within bounded cleanup (interrupted)", e);
+            }
         }
     }
 
