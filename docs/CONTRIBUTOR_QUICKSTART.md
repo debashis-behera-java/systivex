@@ -77,6 +77,93 @@ You do not need the frontend to work on the backend, or the backend toolchain to
 a pure frontend change. PostgreSQL is needed only to **run** the application; tests use
 throwaway Testcontainers databases.
 
+## PostgreSQL/Testcontainers backend tests
+
+### Prerequisites and commands
+
+Use JDK 21 and the Maven wrapper (3.9.16), as recorded in `DEVELOPMENT.md:19-23`.
+Start Docker before running the backend suite. Node 24 is needed only for frontend
+work. The tests start a `postgres:18-alpine` container; a developer-installed
+PostgreSQL 18 server is for running the application, not a prerequisite for these
+tests, and integration tests do not use its data.
+
+From the repository root, run the full verification used by CI (`.github/workflows/backend-ci.yml:40-43`):
+
+```bash
+cd backend
+./mvnw clean test
+```
+
+On Windows PowerShell, use:
+
+```powershell
+cd backend
+.\mvnw.cmd -B clean test
+```
+
+For one test class, from `backend/`:
+
+```bash
+./mvnw -Dtest=TelemetryObservationServiceTest test
+```
+
+```powershell
+.\mvnw.cmd -Dtest=TelemetryObservationServiceTest test
+```
+
+`./mvnw clean test` is the full backend verification. `-DskipTests` only builds the
+artifact and is not a substitute for running the suite.
+
+### Container lifecycle and connection budget
+
+The control-plane setup in
+`backend/src/test/java/com/soubhagya/systivex/twin/AbstractPostgresIntegrationTest.java:19-45`
+creates one static `PostgreSQLContainer("postgres:18-alpine")` per test JVM and starts
+it in a static initializer. `@DynamicPropertySource` supplies its JDBC URL and
+credentials to every Spring context. The same container is therefore shared across
+those contexts; there is no `@ServiceConnection` setup. Each Hikari pool is capped at
+`maximum-pool-size = 5` with `minimum-idle = 0` to limit aggregate connections across
+contexts. Do not raise this cap or add a property merely to work around a failure
+without a separate reviewed decision.
+
+The four services under `backend/target-services/` are separate Maven projects. Their
+own integration tests use their own wrappers and PostgreSQL containers rather than
+the control-plane test's static container.
+
+### Why the real database matters
+
+Mockito can model a lock-timeout exception, but it cannot prove that PostgreSQL actually
+acquires a row lock, enforces a lock timeout, or rolls back a real transaction. For
+Spring/Testcontainers concurrency precedents, see
+`backend/src/test/java/com/soubhagya/systivex/proposal/AuditChainTest.java:220-253`
+and the inventory service's
+`backend/target-services/inventory-service/src/test/java/com/soubhagya/systivex/inventory/InventoryConcurrentReservationTest.java:46-70`.
+
+`TelemetryObservationServiceTest` is a separate example: it uses a fake in-memory
+`TelemetrySource` while its JPA behavior still runs against PostgreSQL
+(`backend/src/test/java/com/soubhagya/systivex/telemetry/TelemetryObservationServiceTest.java:27-34`
+and `:45-49`). Use that fake source for deterministic service-level fixtures; it does
+not prove real HTTP transport or socket-timeout behavior.
+
+### Troubleshooting
+
+- **Docker connection errors:** start Docker Desktop or the supported Docker daemon,
+  confirm `docker info` works, then rerun Maven.
+- **Container churn or port-forwarding instability:** keep the established one-shared-
+  container-per-JVM lifecycle instead of making each Spring context start its own
+  database. This is also why the Hikari connection budget is capped.
+- **Lock timeouts or rollback failures:** inspect the complete assertion chain and SQL
+  state in `backend/target/surefire-reports/` (the `.txt` and `.xml` reports). While the
+  test JVM is alive, `docker ps` and `docker logs <container-id>` can expose PostgreSQL
+  errors; Testcontainers/Ryuk removes the disposable containers after the run.
+- **Unexpected telemetry results:** check the fake snapshot map in the test before
+  suspecting PostgreSQL. Fake HTTP sources and real JPA transactions test different
+  boundaries.
+
+Never disable, skip, weaken, or delete a test to make CI pass. If Docker or another
+prerequisite is unavailable, report the precise blocker (see `CONTRIBUTING.md:76-78`,
+`:179-186`, and `:196-200`).
+
 ## Fork, branch, and open a pull request
 
 You do not need write access. Fork

@@ -10,8 +10,10 @@ import com.soubhagya.systivex.twin.service.EntityNotFoundException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -19,6 +21,13 @@ import org.junit.jupiter.api.Test;
  * deterministic ordering, and snapshot resolution — all without a database.
  */
 class ImpactQueryValidatorTest {
+
+    private final Locale originalLocale = Locale.getDefault();
+
+    @AfterEach
+    void restoreDefaultLocale() {
+        Locale.setDefault(originalLocale);
+    }
 
     private static final UUID ID_A = UUID.fromString("11111111-1111-1111-1111-111111111111");
     private static final UUID ID_B = UUID.fromString("22222222-2222-2222-2222-222222222222");
@@ -106,6 +115,17 @@ class ImpactQueryValidatorTest {
                                 entities, List.of("svc:a"), null, List.of("service"))
                         .includeTypes())
                 .containsExactly(SystemEntityType.SERVICE);
+    }
+
+    @Test
+    void includeTypesParsingIsLocaleIndependent() {
+        Map<UUID, SystemEntity> entities = snapshot();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+
+        assertThat(ImpactQueryValidator.parseSnapshotInputs(
+                        entities, List.of("svc:a"), null, List.of("service", "api"))
+                .includeTypes())
+                .containsExactlyInAnyOrder(SystemEntityType.SERVICE, SystemEntityType.API);
     }
 
     @Test
