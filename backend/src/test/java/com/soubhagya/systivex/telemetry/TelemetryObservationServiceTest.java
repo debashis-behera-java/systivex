@@ -40,12 +40,13 @@ class TelemetryObservationServiceTest extends AbstractPostgresIntegrationTest {
     @Autowired private SystemEntityRepository entities;
     @Autowired private SystemRelationshipRepository relationships;
     @Autowired private ImpactAnalysisService impactService;
+    @Autowired private TelemetryFactWriter factWriter;
 
     private Path realRoot;
     private final Map<Integer, TelemetrySource.Snapshot> snapshots = new HashMap<>();
 
     private TelemetryObservationService service() {
-        return new TelemetryObservationService(entities, port -> snapshots.get(port));
+        return new TelemetryObservationService(entities, port -> snapshots.get(port), factWriter);
     }
 
     @BeforeEach

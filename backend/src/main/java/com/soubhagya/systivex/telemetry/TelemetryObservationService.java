@@ -8,13 +8,11 @@ import com.soubhagya.systivex.twin.service.EntityNotFoundException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Phase 6 observation: annotates the existing connector-managed
@@ -23,7 +21,9 @@ import org.springframework.transaction.annotation.Transactional;
  * <p>Flow per run: load managed services (sorted) → validate identity
  * (port) → collect raw snapshots → validate every payload (parsers fail
  * closed; a privacy or allowlist violation aborts the whole run before any
- * write) → apply all changes in one transaction. Transport failures are
+ * write) → hand the validated facts to {@link TelemetryFactWriter}, which
+ * applies them in one short write transaction after collection. Transport
+ * failures are
  * not validation failures: an unreachable service is recorded as
  * unavailable with a limitation, and a run where nothing was reachable
  * still returns a receipt that proves nothing was observed (zero updates
@@ -47,13 +47,25 @@ public class TelemetryObservationService {
 
     private final SystemEntityRepository entities;
     private final TelemetrySource source;
+    private final TelemetryFactWriter telemetryFactWriter;
 
-    public TelemetryObservationService(SystemEntityRepository entities, TelemetrySource source) {
+    public TelemetryObservationService(
+            SystemEntityRepository entities,
+            TelemetrySource source,
+            TelemetryFactWriter telemetryFactWriter) {
         this.entities = entities;
         this.source = source;
+        this.telemetryFactWriter = telemetryFactWriter;
     }
 
-    @Transactional
+    /**
+     * Runs one observation: reads connector-managed services, collects and
+     * validates telemetry over HTTP entirely outside any database
+     * transaction, then persists the validated facts through {@link
+     * TelemetryFactWriter} in a single short write transaction. The receipt
+     * is built only after that write commits; if the write transaction
+     * fails, no receipt is returned.
+     */
     public ObservationReceipt observe() {
         Instant now = Instant.now();
         List<SystemEntity> managed = managedServices();
@@ -63,20 +75,33 @@ public class TelemetryObservationService {
                             + " synchronize the twin first (POST /api/v1/twin/sync)");
         }
         Map<SystemEntity, Integer> ports = validateIdentity(managed);
+        // Freeze immutable identities before any HTTP collection so the
+        // writer can detect deletion/recreation, ownership, or port changes
+        // that happen while telemetry is being collected. No database write
+        // transaction is open during collection below.
+        List<CapturedServiceIdentity> captured =
+                managed.stream()
+                        .map(
+                                entity ->
+                                        CapturedServiceIdentity.from(entity, ports.get(entity)))
+                        .toList();
         List<ObservedServiceFacts> collected = collectAll(managed, ports);
+
+        // The single write transaction. If it fails (lock timeout, identity
+        // mismatch, database error) it rolls back completely and no receipt
+        // is returned.
+        Map<String, Boolean> changedByRef = telemetryFactWriter.write(captured, collected, now);
 
         int updated = 0;
         int unchanged = 0;
         List<ServiceObservation> services = new ArrayList<>();
         for (ObservedServiceFacts facts : collected) {
-            SystemEntity entity = findManaged(managed, facts.externalRef());
-            boolean factsChanged = applyFacts(entity, facts, now);
+            boolean factsChanged = changedByRef.get(facts.externalRef());
             if (factsChanged) {
                 updated++;
             } else {
                 unchanged++;
             }
-            entities.save(entity);
             services.add(
                     new ServiceObservation(
                             facts.externalRef(),
@@ -135,7 +160,7 @@ public class TelemetryObservationService {
         return ports;
     }
 
-    private static int toPort(Object port) {
+    static int toPort(Object port) {
         if (port instanceof Number number) {
             return number.intValue();
         }
@@ -213,74 +238,6 @@ public class TelemetryObservationService {
                 List.copyOf(limitations));
     }
 
-    private static SystemEntity findManaged(List<SystemEntity> managed, String externalRef) {
-        for (SystemEntity entity : managed) {
-            if (externalRef.equals(entity.getExternalRef())) {
-                return entity;
-            }
-        }
-        throw new IllegalStateException("Collected facts for unmanaged entity: " + externalRef);
-    }
-
-    /**
-     * Merges validated facts into the namespaced {@code runtime} metadata
-     * key, preserving every other key. Returns true when the stored facts
-     * (health + counters) differ — the observation timestamp itself always
-     * advances so staleness is never hidden.
-     */
-    private static boolean applyFacts(
-            SystemEntity entity, ObservedServiceFacts facts, Instant now) {
-        Map<String, Object> runtime = new LinkedHashMap<>();
-        runtime.put("managedBy", TelemetryConnector.CONNECTOR_ID);
-        runtime.put("connectorVersion", TelemetryConnector.CONNECTOR_VERSION);
-        runtime.put("observedAt", now.toString());
-        Map<String, Object> health = new LinkedHashMap<>();
-        health.put("available", facts.healthAvailable());
-        health.put("status", facts.healthStatus());
-        runtime.put("health", health);
-        Map<String, Object> counters = new LinkedHashMap<>(facts.counters());
-        runtime.put("counters", counters);
-        runtime.put("limitations", new ArrayList<>(facts.limitations()));
-
-        boolean factsChanged = !sameFacts(entity.getMetadata().get(TelemetryConnector.RUNTIME_KEY), facts);
-        Map<String, Object> metadata = new HashMap<>(entity.getMetadata());
-        metadata.put(TelemetryConnector.RUNTIME_KEY, runtime);
-        entity.setMetadata(metadata);
-        return factsChanged;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static boolean sameFacts(Object stored, ObservedServiceFacts facts) {
-        if (!(stored instanceof Map<?, ?> map)) {
-            return false;
-        }
-        Object health = map.get("health");
-        String storedStatus = null;
-        boolean storedAvailable = false;
-        if (health instanceof Map<?, ?> healthMap) {
-            Object status = healthMap.get("status");
-            storedStatus = status == null ? null : String.valueOf(status);
-            storedAvailable = Boolean.TRUE.equals(healthMap.get("available"));
-        }
-        if (storedAvailable != facts.healthAvailable()) {
-            return false;
-        }
-        if (storedStatus == null ? facts.healthStatus() != null
-                : !storedStatus.equals(facts.healthStatus())) {
-            return false;
-        }
-        Object counters = map.get("counters");
-        Map<String, Long> storedCounters = new LinkedHashMap<>();
-        if (counters instanceof Map<?, ?> countersMap) {
-            for (Map.Entry<?, ?> entry : countersMap.entrySet()) {
-                Object value = entry.getValue();
-                if (value instanceof Number number) {
-                    storedCounters.put(String.valueOf(entry.getKey()), number.longValue());
-                } else {
-                    return false;
-                }
-            }
-        }
-        return storedCounters.equals(new LinkedHashMap<>(facts.counters()));
-    }
+    // Fact persistence (applyFacts/sameFacts) lives in TelemetryFactWriter,
+    // the single transactional write path for telemetry facts.
 }

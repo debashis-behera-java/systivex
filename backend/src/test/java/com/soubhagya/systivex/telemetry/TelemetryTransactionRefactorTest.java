@@ -1,0 +1,366 @@
+package com.soubhagya.systivex.telemetry;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.soubhagya.systivex.observation.OwnershipConflictException;
+import com.soubhagya.systivex.observation.SyncResult;
+import com.soubhagya.systivex.observation.TwinSyncService;
+import com.soubhagya.systivex.twin.AbstractPostgresIntegrationTest;
+import com.soubhagya.systivex.twin.model.SystemEntity;
+import com.soubhagya.systivex.twin.model.SystemEntityType;
+import com.soubhagya.systivex.twin.repository.SystemEntityRepository;
+import com.soubhagya.systivex.twin.repository.SystemRelationshipRepository;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * Issue #64: telemetry HTTP collection must happen outside the JPA write
+ * transaction, and the single writer transaction must lock (in ascending
+ * externalRef order) and revalidate captured identities before mutating.
+ * Uses real PostgreSQL via Testcontainers and latch/barrier rendezvous —
+ * no sleeps — for every concurrency scenario.
+ */
+@SpringBootTest
+class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
+
+    private static final String GATEWAY = "target-service:gateway-service";
+    private static final String INVENTORY = "target-service:inventory-service";
+    private static final String ORDER = "target-service:order-service";
+    private static final String PAYMENT = "target-service:payment-service";
+    private static final List<String> SERVICES = List.of(GATEWAY, INVENTORY, ORDER, PAYMENT);
+
+    @Autowired private TwinSyncService syncService;
+    @Autowired private SystemEntityRepository entities;
+    @Autowired private SystemRelationshipRepository relationships;
+    @Autowired private TelemetryFactWriter factWriter;
+    @Autowired private PlatformTransactionManager transactionManager;
+
+    private TransactionTemplate txTemplate;
+    private Path realRoot;
+    private final Map<Integer, TelemetrySource.Snapshot> snapshots = new HashMap<>();
+
+    private TelemetryObservationService service() {
+        return service(port -> snapshots.get(port));
+    }
+
+    private TelemetryObservationService service(TelemetrySource source) {
+        return new TelemetryObservationService(entities, source, factWriter);
+    }
+
+    @BeforeEach
+    void setUp() {
+        txTemplate = new TransactionTemplate(transactionManager);
+        realRoot = Path.of("").toAbsolutePath().resolve("target-services");
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Files.isDirectory(realRoot), "real target-services tree not present");
+        relationships.deleteAll();
+        entities.deleteAll();
+        snapshots.clear();
+        snapshots.put(8081, new TelemetrySource.Snapshot(
+                "{\"status\":\"UP\"}", "http_server_requests_seconds_count 9\n"));
+        snapshots.put(8082, new TelemetrySource.Snapshot(
+                "{\"status\":\"UP\"}",
+                "checkout_success_total 2\ncheckout_failure_total 1\n"));
+        snapshots.put(8083, new TelemetrySource.Snapshot(
+                "{\"status\":\"UP\"}",
+                "payment_authorization_success_total 5\npayment_authorization_declined_total 0\n"));
+        snapshots.put(8084, new TelemetrySource.Snapshot(
+                "{\"status\":\"UP\"}",
+                "inventory_reservation_success_total 4\ninventory_reservation_rejected_total 1\n"));
+        syncService.synchronize(realRoot);
+    }
+
+    @Test
+    void collectionRunsOutsideAnyTransactionAndPerformsZeroWrites() {
+        List<Boolean> txActiveDuringFetch = Collections.synchronizedList(new ArrayList<>());
+        TelemetrySource source = port -> {
+            txActiveDuringFetch.add(TransactionSynchronizationManager.isActualTransactionActive());
+            // Collection phase must not have written anything yet.
+            assertThat(entities.findAll())
+                    .noneMatch(e -> e.getMetadata() != null
+                            && e.getMetadata().containsKey(TelemetryConnector.RUNTIME_KEY));
+            return snapshots.get(port);
+        };
+
+        ObservationReceipt receipt = service(source).observe();
+
+        assertThat(receipt.servicesProcessed()).isEqualTo(4);
+        assertThat(txActiveDuringFetch).hasSize(4).containsOnly(false);
+        assertThat(receipt.factsUpdated()).isEqualTo(4);
+        assertAllHaveRuntime();
+    }
+
+    @Test
+    void portChangeDuringCollectionRollsBackEverything() {
+        AtomicBoolean mutated = new AtomicBoolean();
+        TelemetrySource source = port -> {
+            if (mutated.compareAndSet(false, true)) {
+                txTemplate.executeWithoutResult(status -> {
+                    SystemEntity payment = entities.findByExternalRef(PAYMENT).orElseThrow();
+                    Map<String, Object> metadata = new HashMap<>(payment.getMetadata());
+                    metadata.put("port", 9999);
+                    payment.setMetadata(metadata);
+                    entities.save(payment);
+                });
+            }
+            return snapshots.get(port);
+        };
+
+        assertThatThrownBy(() -> service(source).observe())
+                .isInstanceOf(OwnershipConflictException.class)
+                .hasMessageContaining("port changed");
+        assertNoRuntimeAnywhere();
+    }
+
+    @Test
+    void ownershipChangeDuringCollectionRollsBackEverything() {
+        AtomicBoolean mutated = new AtomicBoolean();
+        TelemetrySource source = port -> {
+            if (mutated.compareAndSet(false, true)) {
+                txTemplate.executeWithoutResult(status -> {
+                    SystemEntity order = entities.findByExternalRef(ORDER).orElseThrow();
+                    Map<String, Object> metadata = new HashMap<>(order.getMetadata());
+                    metadata.put("managedBy", "manual-team");
+                    order.setMetadata(metadata);
+                    entities.save(order);
+                });
+            }
+            return snapshots.get(port);
+        };
+
+        assertThatThrownBy(() -> service(source).observe())
+                .isInstanceOf(OwnershipConflictException.class)
+                .hasMessageContaining("no longer connector-managed");
+        assertNoRuntimeAnywhere();
+    }
+
+    @Test
+    void deletionAndRecreationDuringCollectionRollsBackWithUuidMismatch() {
+        AtomicBoolean mutated = new AtomicBoolean();
+        TelemetrySource source = port -> {
+            if (mutated.compareAndSet(false, true)) {
+                txTemplate.executeWithoutResult(status -> {
+                    SystemEntity old = entities.findByExternalRef(INVENTORY).orElseThrow();
+                    SystemEntityType type = old.getType();
+                    String name = old.getName();
+                    String environment = old.getEnvironment();
+                    Map<String, Object> metadata = new HashMap<>(old.getMetadata());
+                    entities.delete(old);
+                    entities.flush();
+                    entities.saveAndFlush(
+                            new SystemEntity(type, name, INVENTORY, environment, metadata));
+                });
+            }
+            return snapshots.get(port);
+        };
+
+        assertThatThrownBy(() -> service(source).observe())
+                .isInstanceOf(OwnershipConflictException.class)
+                .hasMessageContaining("UUID mismatch");
+        assertThat(entities.findByExternalRef(INVENTORY)).isPresent();
+        assertNoRuntimeAnywhere();
+    }
+
+    @Test
+    void heldRowLockBeyondTimeoutFailsBoundedWithRollbackAndNoReceipt() throws Exception {
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService holderPool = Executors.newSingleThreadExecutor();
+        ExecutorService observerPool = Executors.newSingleThreadExecutor();
+        Future<?> holder = holderPool.submit(() -> {
+            txTemplate.executeWithoutResult(status -> {
+                entities.findByExternalRefForUpdate(ORDER).orElseThrow();
+                locked.countDown();
+                awaitQuietly(release);
+            });
+            return null;
+        });
+        try {
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            long startedNanos = System.nanoTime();
+            Future<ObservationReceipt> attempt = observerPool.submit(() -> service().observe());
+
+            assertThatThrownBy(() -> attempt.get(30, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .satisfies(e -> assertLockTimeoutCause((ExecutionException) e));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            assertThat(elapsedMillis).isLessThan(25_000);
+        } finally {
+            release.countDown();
+            holder.get(10, TimeUnit.SECONDS);
+            holderPool.shutdownNow();
+            observerPool.shutdownNow();
+        }
+        assertNoRuntimeAnywhere();
+    }
+
+    @Test
+    void concurrentObserversSerializeWithoutDeadlock() throws Exception {
+        CyclicBarrier rendezvous = new CyclicBarrier(2);
+        TelemetrySource source = port -> {
+            try {
+                rendezvous.await(15, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new IllegalStateException("collection rendezvous failed", e);
+            }
+            return snapshots.get(port);
+        };
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        ObservationReceipt first;
+        ObservationReceipt second;
+        try {
+            Future<ObservationReceipt> a = pool.submit(() -> service(source).observe());
+            Future<ObservationReceipt> b = pool.submit(() -> service(source).observe());
+            first = a.get(60, TimeUnit.SECONDS);
+            second = b.get(60, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(first.servicesProcessed()).isEqualTo(4);
+        assertThat(second.servicesProcessed()).isEqualTo(4);
+        // Identical facts: one writer updates, the other observes unchanged.
+        assertThat(first.factsUpdated() + second.factsUpdated()).isEqualTo(4);
+        assertThat(first.factsUnchanged() + second.factsUnchanged()).isEqualTo(4);
+        assertAllHaveRuntime();
+    }
+
+    @Test
+    void syncDuringCollectionDoesNotDeadlockOrLoseRuntime() throws Exception {
+        CountDownLatch collecting = new CountDownLatch(1);
+        CountDownLatch releaseCollection = new CountDownLatch(1);
+        AtomicBoolean firstFetch = new AtomicBoolean(true);
+        TelemetrySource source = port -> {
+            if (firstFetch.compareAndSet(true, false)) {
+                collecting.countDown();
+                awaitQuietly(releaseCollection);
+            }
+            return snapshots.get(port);
+        };
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<ObservationReceipt> observation = pool.submit(() -> service(source).observe());
+            assertThat(collecting.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // A full sync runs while telemetry collection is in flight.
+            SyncResult sync = syncService.synchronize(realRoot);
+            assertThat(sync.entitiesCreated()).isZero();
+            assertThat(sync.entitiesUpdated()).isZero();
+            assertThat(sync.entitiesUnchanged()).isEqualTo(15);
+
+            releaseCollection.countDown();
+            ObservationReceipt receipt = observation.get(30, TimeUnit.SECONDS);
+            assertThat(receipt.servicesProcessed()).isEqualTo(4);
+            assertThat(receipt.factsUpdated()).isEqualTo(4);
+        } finally {
+            releaseCollection.countDown();
+            pool.shutdownNow();
+        }
+        assertAllHaveRuntime();
+    }
+
+    @Test
+    void writerRefreshesStalePersistenceContextInstanceBeforeComparing() {
+        Map<String, Boolean> changed = txTemplate.execute(status -> {
+            SystemEntity gateway = entities.findByExternalRef(GATEWAY).orElseThrow();
+            assertThat(gateway.getMetadata())
+                    .doesNotContainKey(TelemetryConnector.RUNTIME_KEY);
+            CapturedServiceIdentity identity = CapturedServiceIdentity.from(gateway, 8081);
+
+            // A concurrent observation commits identical gateway facts while
+            // this persistence context already holds the gateway row.
+            ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                Future<ObservationReceipt> concurrent = pool.submit(() -> service().observe());
+                assertThat(concurrent.get(30, TimeUnit.SECONDS).factsUpdated()).isEqualTo(4);
+            } catch (Exception e) {
+                throw new IllegalStateException("concurrent observation failed", e);
+            } finally {
+                pool.shutdownNow();
+            }
+
+            // The in-context instance is still stale (no runtime key)...
+            assertThat(gateway.getMetadata())
+                    .doesNotContainKey(TelemetryConnector.RUNTIME_KEY);
+
+            ObservedServiceFacts facts = new ObservedServiceFacts(
+                    GATEWAY, 8081, "UP", true, Map.of(), List.of());
+            Map<String, Boolean> result =
+                    factWriter.write(List.of(identity), List.of(facts), Instant.now());
+
+            // ...but after refresh + apply the exact instance carries runtime,
+            // and the refreshed comparison correctly reports "unchanged".
+            assertThat(gateway.getMetadata()).containsKey(TelemetryConnector.RUNTIME_KEY);
+            return result;
+        });
+
+        assertThat(changed.get(GATEWAY)).isFalse();
+    }
+
+    private void assertLockTimeoutCause(ExecutionException e) {
+        Throwable cause = e.getCause();
+        StringBuilder chain = new StringBuilder();
+        while (cause != null) {
+            chain.append(cause.getClass().getName()).append(": ").append(cause.getMessage()).append(" | ");
+            cause = cause.getCause();
+        }
+        String text = chain.toString().toLowerCase();
+        assertThat(text)
+                .describedAs("expected a bounded lock-timeout failure, got: %s", chain)
+                .contains("lock")
+                .satisfiesAnyOf(
+                        t -> assertThat(t).contains("timeout"),
+                        t -> assertThat(t).contains("pessimistic"),
+                        t -> assertThat(t).contains("cannotacquirelock"),
+                        t -> assertThat(t).contains("could not acquire"),
+                        t -> assertThat(t).contains("55p03"));
+    }
+
+    private void assertAllHaveRuntime() {
+        for (String ref : SERVICES) {
+            SystemEntity entity = entities.findByExternalRef(ref).orElseThrow();
+            assertThat(entity.getMetadata())
+                    .describedAs("%s should carry runtime evidence", ref)
+                    .containsKey(TelemetryConnector.RUNTIME_KEY);
+        }
+    }
+
+    private void assertNoRuntimeAnywhere() {
+        assertThat(entities.findAll())
+                .noneMatch(e -> e.getMetadata() != null
+                        && e.getMetadata().containsKey(TelemetryConnector.RUNTIME_KEY));
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+}
