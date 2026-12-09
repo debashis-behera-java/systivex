@@ -388,22 +388,29 @@ class TelemetryTransactionRefactorTest extends AbstractPostgresIntegrationTest {
             // original pass/fail outcome.
             releaseHolder.countDown();
             releaseCollection.countDown();
+            Throwable cleanupFailure = null;
             try {
                 shutdownAndAwait(holderPool);
-            } catch (Throwable cleanupFailure) {
-                if (primaryFailure != null) {
-                    primaryFailure.addSuppressed(cleanupFailure);
-                } else {
-                    throw cleanupFailure;
-                }
+            } catch (Throwable t) {
+                cleanupFailure = t;
             }
             try {
                 shutdownAndAwait(contenderPool);
-            } catch (Throwable cleanupFailure) {
+            } catch (Throwable t) {
+                if (cleanupFailure == null) {
+                    cleanupFailure = t;
+                } else {
+                    cleanupFailure.addSuppressed(t);
+                }
+            }
+            if (cleanupFailure != null) {
                 if (primaryFailure != null) {
                     primaryFailure.addSuppressed(cleanupFailure);
                 } else {
-                    throw cleanupFailure;
+                    // cleanupFailure is a Throwable variable, so it cannot be
+                    // rethrown directly without a throws declaration; fail with
+                    // it as the cause instead of silently swallowing it.
+                    throw new AssertionError("executor cleanup failed", cleanupFailure);
                 }
             }
         }
